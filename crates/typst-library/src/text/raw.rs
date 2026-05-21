@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use comemo::Tracked;
 use ecow::{EcoString, EcoVec};
 use syntect::highlighting::{self as synt};
-use syntect::parsing::{ParseSyntaxError, SyntaxDefinition, SyntaxSet, SyntaxSetBuilder};
+use syntect::parsing::{ParseSyntaxError, SyntaxDefinition, SyntaxSet};
 use typst_syntax::{LinkedNode, Span, Spanned, split_newlines};
 use typst_utils::ManuallyHash;
 use unicode_segmentation::UnicodeSegmentation;
@@ -17,8 +17,9 @@ use crate::diag::{
 };
 use crate::engine::Engine;
 use crate::foundations::{
-    Bytes, Content, Derived, OneOrMultiple, Packed, PlainText, ShowSet, Smart,
-    StyleChain, Styles, Synthesize, Target, TargetElem, cast, elem, scope,
+    Bytes, Content, Derived, Fold, OneOrMultiple, Packed, PlainText, ShowSet,
+    Smart, StyleChain, Styles, Synthesize, Target, TargetElem, cast, elem,
+    scope,
 };
 use crate::introspection::{Locatable, Tagged};
 use crate::layout::{Em, HAlignment};
@@ -256,11 +257,11 @@ pub struct RawElem {
     /// ```
     /// ````
     #[parse(match args.named("syntaxes")? {
-        Some(sources) => Some(RawSyntax::load(engine.world, sources)?),
+        Some(sources) => Some(RawSyntaxes::load(engine.world, sources)?),
         None => None,
     })]
     #[fold]
-    pub syntaxes: Derived<OneOrMultiple<DataSource>, Vec<RawSyntax>>,
+    pub syntaxes: Derived<OneOrMultiple<DataSource>, RawSyntaxes>,
 
     /// The theme to use for syntax highlighting. Themes should be in the
     /// #link("https://www.sublimetext.com/docs/color_schemes_tmtheme.html")[`tmTheme` file format].
@@ -447,15 +448,11 @@ impl Packed<RawElem> {
             )
             .highlight();
         } else if let Some((syntax_set, syntax)) = lang.and_then(|token| {
-            // Prefer user-provided syntaxes over built-in ones.
             syntaxes
                 .derived
-                .iter()
-                .map(|syntax| syntax.get())
-                .chain(std::iter::once(&*RAW_SYNTAXES))
-                .find_map(|set| {
-                    set.find_syntax_by_token(&token).map(|syntax| (set, syntax))
-                })
+                .get()
+                .find_syntax_by_token(&token)
+                .map(|syntax| (syntaxes.derived.get(), syntax))
         }) {
             let mut highlighter = syntect::easy::HighlightLines::new(syntax, theme);
             for (i, (line, line_span)) in lines.into_iter().enumerate() {
@@ -577,45 +574,87 @@ cast! {
     v: EcoString => Self::Text(v),
 }
 
-/// A loaded syntax.
+/// A collection of loaded custom syntaxes, built into a single
+/// [`SyntaxSet`] together with the built-in syntaxes.
 #[derive(Debug, Clone, PartialEq, Hash)]
-pub struct RawSyntax(Arc<ManuallyHash<SyntaxSet>>);
+pub struct RawSyntaxes {
+    /// Raw bytes of all loaded syntax files, kept for [`Fold`] rebuilding.
+    bytes: Vec<Bytes>,
+    /// The combined syntax set.
+    set: Arc<ManuallyHash<SyntaxSet>>,
+}
 
-impl RawSyntax {
+impl Default for RawSyntaxes {
+    fn default() -> Self {
+        let set = SyntaxSet::new();
+        Self {
+            bytes: Vec::new(),
+            set: Arc::new(ManuallyHash::new(set, 0)),
+        }
+    }
+}
+
+impl RawSyntaxes {
     /// Load syntaxes from sources.
     fn load(
         world: Tracked<dyn World + '_>,
         sources: Spanned<OneOrMultiple<DataSource>>,
-    ) -> SourceResult<Derived<OneOrMultiple<DataSource>, Vec<RawSyntax>>> {
+    ) -> SourceResult<Derived<OneOrMultiple<DataSource>, RawSyntaxes>> {
         let loaded = sources.load(world)?;
-        let list = loaded
-            .iter()
-            .map(|data| Self::decode(&data.data).within(data))
-            .collect::<SourceResult<_>>()?;
-        Ok(Derived::new(sources.v, list))
+        let bytes: Vec<Bytes> =
+            loaded.iter().map(|data| data.data.clone()).collect();
+
+        // Parse each file for per-file error reporting.
+        for data in loaded.iter() {
+            Self::decode(&data.data).within(data)?;
+        }
+
+        let set = Self::build(&bytes);
+        Ok(Derived::new(sources.v, RawSyntaxes { bytes, set }))
     }
 
-    /// Decode a syntax from a loaded source.
+    /// Decode a syntax from raw bytes.
+    ///
+    /// Used for validation with per-file error reporting.
+    #[comemo::memoize]
+    fn decode(bytes: &Bytes) -> LoadResult<()> {
+        let str = bytes.as_str()?;
+        SyntaxDefinition::load_from_str(str, false, None)
+            .map_err(format_syntax_error)?;
+        Ok(())
+    }
+
+    /// Build a combined SyntaxSet from all custom syntax bytes + builtins.
     #[comemo::memoize]
     #[typst_macros::time(name = "load syntaxes")]
-    fn decode(bytes: &Bytes) -> LoadResult<RawSyntax> {
-        let str = bytes.as_str()?;
-
-        let syntax = SyntaxDefinition::load_from_str(str, false, None)
-            .map_err(format_syntax_error)?;
-
-        let mut builder = SyntaxSetBuilder::new();
-        builder.add(syntax);
-
-        Ok(RawSyntax(Arc::new(ManuallyHash::new(
-            builder.build(),
-            typst_utils::hash128(bytes),
-        ))))
+    fn build(bytes: &Vec<Bytes>) -> Arc<ManuallyHash<SyntaxSet>> {
+        let mut builder = (*RAW_SYNTAXES).clone().into_builder();
+        let mut hash = 0u128;
+        for b in bytes {
+            if let Ok(str) = b.as_str() {
+                if let Ok(syntax) =
+                    SyntaxDefinition::load_from_str(str, false, None)
+                {
+                    builder.add(syntax);
+                }
+            }
+            hash = hash.wrapping_add(typst_utils::hash128(b));
+        }
+        Arc::new(ManuallyHash::new(builder.build(), hash))
     }
 
     /// Return the underlying syntax set.
     fn get(&self) -> &SyntaxSet {
-        self.0.as_ref()
+        self.set.as_ref()
+    }
+}
+
+impl Fold for RawSyntaxes {
+    fn fold(self, outer: Self) -> Self {
+        let bytes: Vec<Bytes> =
+            outer.bytes.into_iter().chain(self.bytes).collect();
+        let set = Self::build(&bytes);
+        RawSyntaxes { bytes, set }
     }
 }
 
