@@ -1,0 +1,15 @@
+%YAML 1.2
+---
+name: Inner
+file_extensions: [inner]
+scope: source.inner
+
+contexts:
+  main:
+    - match: 'INNER:'
+      scope: keyword.control.inner
+      push: inner_block
+
+  inner_block:
+    - match: '\b\w+\b'
+      scope: string.unquoted.inner

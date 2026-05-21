@@ -1,0 +1,16 @@
+%YAML 1.2
+---
+name: Foo
+file_extensions: [foo]
+scope: source.foo
+
+contexts:
+  main:
+    - match: 'PY:'
+      scope: keyword.control.foo
+      push: python_block
+
+  python_block:
+    - match: '$\n?'
+      pop: true
+    - include: scope:source.python

@@ -1,0 +1,16 @@
+%YAML 1.2
+---
+name: Outer
+file_extensions: [outer]
+scope: source.outer
+
+contexts:
+  main:
+    - match: 'OUTER:'
+      scope: keyword.control.outer
+      push: outer_block
+
+  outer_block:
+    - match: '$\n?'
+      pop: true
+    - include: scope:source.inner
